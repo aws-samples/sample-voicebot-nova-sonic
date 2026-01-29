@@ -8,6 +8,7 @@ const socket = io();
 const voiceBtn = document.getElementById('voice-btn');
 const micIcon = voiceBtn.querySelector('.mic-icon');
 const stopIcon = voiceBtn.querySelector('.stop-icon');
+const voiceStatus = document.getElementById('voice-status');
 const chatContainer = document.getElementById('chat-container');
 const voiceHint = document.querySelector('.voice-hint');
 const waveformCanvas = document.getElementById('waveform-canvas');
@@ -15,6 +16,49 @@ const ctx = waveformCanvas.getContext('2d');
 const ringCanvas = document.getElementById('ring-canvas');
 const ringCtx = ringCanvas.getContext('2d');
 const themeToggle = document.getElementById('theme-toggle');
+
+// Voice button state management
+const VoiceState = {
+    IDLE: 'idle',
+    CONNECTING: 'connecting', 
+    LISTENING: 'listening',
+    PROCESSING: 'processing',
+    SPEAKING: 'speaking'
+};
+
+let currentVoiceState = VoiceState.IDLE;
+
+function setVoiceState(state) {
+    currentVoiceState = state;
+    
+    // Remove all state classes
+    voiceBtn.classList.remove('idle', 'connecting', 'listening', 'processing', 'speaking', 'active');
+    voiceStatus.classList.remove('connecting', 'listening', 'processing', 'speaking');
+    
+    // Add new state class
+    voiceBtn.classList.add(state);
+    
+    // Update status text
+    const statusMessages = {
+        [VoiceState.IDLE]: '',
+        [VoiceState.CONNECTING]: '<span class="voice-status-dot"></span>Connecting...',
+        [VoiceState.LISTENING]: '<span class="voice-status-dot"></span>Listening...',
+        [VoiceState.PROCESSING]: '<span class="voice-status-dot"></span>Thinking...',
+        [VoiceState.SPEAKING]: '<span class="voice-status-dot"></span>Speaking...'
+    };
+    
+    voiceStatus.innerHTML = statusMessages[state];
+    voiceStatus.className = 'voice-status ' + state;
+    
+    // Update icons
+    if (state === VoiceState.IDLE) {
+        micIcon.classList.remove('hidden');
+        stopIcon.classList.add('hidden');
+    } else {
+        micIcon.classList.add('hidden');
+        stopIcon.classList.remove('hidden');
+    }
+}
 
 // Settings elements
 const settingsToggle = document.getElementById('settings-toggle');
@@ -76,6 +120,10 @@ let targetAssistantAudioLevel = 0;
 let hueRotation = 0;
 let isAnimating = false;
 
+// Particle system for ambient effect
+let particles = [];
+const MAX_PARTICLES = 25;
+
 // Audio playback duration tracking
 let speechStartTime = 0;
 let totalAudioDuration = 0;
@@ -119,9 +167,54 @@ let sessionStartTime = null;
 let sessionTimeoutTimer = null;
 let sessionWarningTimer = null;
 
+// Session display timer
+let sessionDisplayTimer = null;
+const sessionTimerElement = document.getElementById('session-timer');
+const sessionTimerDisplay = document.getElementById('session-time');
+
+function formatSessionTime(seconds) {
+    const mins = Math.floor(seconds / 60);
+    const secs = seconds % 60;
+    return `${mins}:${secs.toString().padStart(2, '0')}`;
+}
+
+function startSessionDisplayTimer() {
+    if (!sessionTimerElement || !sessionTimerDisplay) return;
+    
+    sessionTimerElement.classList.remove('hidden');
+    sessionTimerElement.classList.add('active');
+    sessionTimerDisplay.textContent = '0:00';
+    
+    sessionDisplayTimer = setInterval(() => {
+        if (sessionStartTime) {
+            const elapsed = Math.floor((Date.now() - sessionStartTime) / 1000);
+            sessionTimerDisplay.textContent = formatSessionTime(elapsed);
+            
+            // Warning state at 6 minutes
+            if (elapsed >= 360) {
+                sessionTimerElement.classList.add('warning');
+            }
+        }
+    }, 1000);
+}
+
+function stopSessionDisplayTimer() {
+    if (sessionDisplayTimer) {
+        clearInterval(sessionDisplayTimer);
+        sessionDisplayTimer = null;
+    }
+    if (sessionTimerElement) {
+        sessionTimerElement.classList.add('hidden');
+        sessionTimerElement.classList.remove('active', 'warning');
+    }
+}
+
 function startSessionTimers() {
     clearSessionTimers();
     sessionStartTime = Date.now();
+    
+    // Start display timer
+    startSessionDisplayTimer();
     
     // Warning timer at 6 minutes
     sessionWarningTimer = setTimeout(() => {
@@ -144,6 +237,7 @@ function clearSessionTimers() {
         sessionWarningTimer = null;
     }
     sessionStartTime = null;
+    stopSessionDisplayTimer();
 }
 
 function showSessionWarning() {
@@ -657,6 +751,29 @@ function initWaveformCanvas() {
     ringCanvas.height = ringSize * dpr;
     ringCtx.setTransform(1, 0, 0, 1, 0, 0); // Reset transform
     ringCtx.scale(dpr, dpr);
+
+    // Initialize particles
+    initParticles(rect.width, rect.height);
+}
+
+function initParticles(width, height) {
+    particles = [];
+    for (let i = 0; i < MAX_PARTICLES; i++) {
+        particles.push(createParticle(width, height));
+    }
+}
+
+function createParticle(width, height) {
+    return {
+        x: Math.random() * width,
+        y: Math.random() * height,
+        vx: (Math.random() - 0.5) * 0.3,
+        vy: (Math.random() - 0.5) * 0.3,
+        size: Math.random() * 2.5 + 0.5,
+        alpha: Math.random() * 0.4 + 0.1,
+        hue: Math.random() * 60 + 250, // Purple-blue range
+        pulseOffset: Math.random() * Math.PI * 2
+    };
 }
 
 function startWaveformAnimation() {
@@ -719,6 +836,12 @@ function animateWaveform() {
     // Vibration intensity - almost completely still when idle
     const vibrationIntensity = 0.005 + userLevel * 0.995;
 
+    // Draw ambient glow background when audio is active
+    drawAmbientGlow(ctx, width, height, time, userLevel, assistantAudioLevel);
+
+    // Draw floating particles
+    drawParticles(ctx, width, height, time, userLevel, assistantAudioLevel);
+
     // Draw single vibrating line with heavy glow (user mic only)
     drawSingleGlowingWave(ctx, width, centerY, baseAmplitude, time, userLevel, vibrationIntensity);
     
@@ -750,6 +873,73 @@ function animateWaveform() {
     }
 
     animationId = requestAnimationFrame(animateWaveform);
+}
+
+// Draw ambient glow background when audio is active
+function drawAmbientGlow(ctx, width, height, time, userLevel, assistantLevel) {
+    const combinedLevel = Math.max(userLevel, assistantLevel * 0.7);
+    if (combinedLevel < 0.02) return;
+
+    const pulse = Math.sin(time * 2) * 0.3 + 0.7;
+    const alpha = combinedLevel * 0.12 * pulse;
+
+    // Color based on who's active - green for user, purple for assistant
+    const hue = userLevel > assistantLevel ? 140 : 270;
+
+    const gradient = ctx.createRadialGradient(
+        width / 2, height / 2, 0,
+        width / 2, height / 2, Math.max(width, height) * 0.5
+    );
+    gradient.addColorStop(0, `hsla(${hue}, 70%, 50%, ${alpha})`);
+    gradient.addColorStop(0.5, `hsla(${hue}, 60%, 40%, ${alpha * 0.4})`);
+    gradient.addColorStop(1, 'transparent');
+
+    ctx.fillStyle = gradient;
+    ctx.fillRect(0, 0, width, height);
+}
+
+// Draw floating particles that react to audio
+function drawParticles(ctx, width, height, time, userLevel, assistantLevel) {
+    const combinedLevel = Math.max(userLevel, assistantLevel * 0.5);
+    if (combinedLevel < 0.03) return;
+
+    const centerY = height / 2;
+
+    particles.forEach(p => {
+        // Update position with audio reactivity
+        const audioInfluence = combinedLevel * 1.5;
+        p.x += p.vx + Math.sin(time + p.pulseOffset) * audioInfluence;
+        p.y += p.vy + Math.cos(time * 0.7 + p.pulseOffset) * audioInfluence * 0.4;
+
+        // Gentle attraction towards center when audio is active
+        const dx = width / 2 - p.x;
+        const dy = centerY - p.y;
+        p.x += dx * 0.0008 * combinedLevel;
+        p.y += dy * 0.0015 * combinedLevel;
+
+        // Wrap around edges
+        if (p.x < 0) p.x = width;
+        if (p.x > width) p.x = 0;
+        if (p.y < 0) p.y = height;
+        if (p.y > height) p.y = 0;
+
+        // Draw particle with pulsing effect
+        const pulse = Math.sin(time * 3 + p.pulseOffset) * 0.5 + 0.5;
+        const size = p.size * (1 + combinedLevel * 1.5 * pulse);
+        const alpha = p.alpha * combinedLevel * (0.6 + pulse * 0.4);
+
+        // Main particle
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, size, 0, Math.PI * 2);
+        ctx.fillStyle = `hsla(${p.hue + time * 8}, 75%, 70%, ${alpha})`;
+        ctx.fill();
+
+        // Soft glow around particle
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, size * 2.5, 0, Math.PI * 2);
+        ctx.fillStyle = `hsla(${p.hue + time * 8}, 75%, 60%, ${alpha * 0.25})`;
+        ctx.fill();
+    });
 }
 
 function drawSingleGlowingWave(ctx, width, centerY, amplitude, time, level, vibrationIntensity) {
@@ -937,6 +1127,9 @@ const responseTimingToSensitivity = {
 async function initializeSession() {
     if (sessionInitialized) return;
 
+    // Show connecting state
+    setVoiceState(VoiceState.CONNECTING);
+
     try {
         await new Promise((resolve, reject) => {
             const timeout = setTimeout(() => reject(new Error('Connection timeout')), 10000);
@@ -1049,10 +1242,11 @@ async function startStreaming() {
         }
 
         isStreaming = true;
-        voiceBtn.classList.add('active');
-        micIcon.classList.add('hidden');
-        stopIcon.classList.remove('hidden');
+        setVoiceState(VoiceState.LISTENING);
         voiceHint.textContent = 'Tap to stop';
+        
+        // Hide empty state when session starts
+        hideEmptyState();
         
         // Disable settings during conversation
         setSettingsDisabled(true);
@@ -1104,8 +1298,7 @@ function stopStreaming() {
     }
 
     voiceBtn.classList.remove('active');
-    micIcon.classList.remove('hidden');
-    stopIcon.classList.add('hidden');
+    setVoiceState(VoiceState.IDLE);
     voiceHint.textContent = 'Tap to start conversation';
 
     // Stop waveform animation
@@ -1165,7 +1358,26 @@ function createNovaIcon() {
 // Track rendered message count to avoid re-rendering
 let renderedMessageCount = 0;
 
+// Hide empty state when first message is added
+function hideEmptyState() {
+    const emptyState = document.getElementById('chat-empty-state');
+    if (emptyState && !emptyState.classList.contains('hidden')) {
+        emptyState.classList.add('hidden');
+    }
+}
+
+// Show empty state when chat is cleared
+function showEmptyState() {
+    const emptyState = document.getElementById('chat-empty-state');
+    if (emptyState) {
+        emptyState.classList.remove('hidden');
+    }
+}
+
 function createMessageElement(item) {
+    // Hide empty state when creating any message
+    hideEmptyState();
+    
     if (item.endOfConversation) {
         const endDiv = document.createElement('div');
         endDiv.className = 'message system';
@@ -1190,6 +1402,25 @@ function createMessageElement(item) {
             iconWrapper.appendChild(createNovaIcon());
             messageDiv.appendChild(iconWrapper);
         }
+        
+        // Add user avatar for user messages
+        if (roleLowerCase === 'user') {
+            const avatarWrapper = document.createElement('div');
+            avatarWrapper.className = 'user-avatar';
+            const userSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+            userSvg.setAttribute('viewBox', '0 0 24 24');
+            userSvg.setAttribute('fill', 'currentColor');
+            const circlePath = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+            circlePath.setAttribute('cx', '12');
+            circlePath.setAttribute('cy', '8');
+            circlePath.setAttribute('r', '4');
+            const bodyPath = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+            bodyPath.setAttribute('d', 'M12 14c-4 0-8 2-8 4v2h16v-2c0-2-4-4-8-4z');
+            userSvg.appendChild(circlePath);
+            userSvg.appendChild(bodyPath);
+            avatarWrapper.appendChild(userSvg);
+            messageDiv.appendChild(avatarWrapper);
+        }
 
         const content = document.createElement('div');
         content.className = 'message-content';
@@ -1203,11 +1434,23 @@ function createMessageElement(item) {
             content.appendChild(interruptedSpan);
         }
         
+        // Add timestamp
+        const timestamp = document.createElement('span');
+        timestamp.className = 'message-time';
+        timestamp.textContent = formatMessageTime(item.timestamp || Date.now());
+        content.appendChild(timestamp);
+        
         messageDiv.appendChild(content);
 
         return messageDiv;
     }
     return null;
+}
+
+// Format timestamp for messages
+function formatMessageTime(timestamp) {
+    const date = new Date(timestamp);
+    return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
 function createToolCard(item) {
@@ -1616,6 +1859,34 @@ function clearChatUI() {
     chatContainer.innerHTML = '';
     renderedMessageCount = 0;
     clearAllToolCards();
+    // Re-add empty state HTML
+    const emptyStateHTML = `
+        <div id="chat-empty-state" class="chat-empty-state">
+            <div class="empty-state-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                    <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
+                    <circle cx="12" cy="10" r="1" fill="currentColor"></circle>
+                    <circle cx="8" cy="10" r="1" fill="currentColor"></circle>
+                    <circle cx="16" cy="10" r="1" fill="currentColor"></circle>
+                </svg>
+            </div>
+            <h3 class="empty-state-title">Ready to chat</h3>
+            <p class="empty-state-description">
+                Tap the microphone to start a voice conversation, or use the keyboard to type.
+            </p>
+            <div class="empty-state-hints">
+                <div class="hint-item">
+                    <span class="hint-icon">🎤</span>
+                    <span>Voice: Natural conversation</span>
+                </div>
+                <div class="hint-item">
+                    <span class="hint-icon">⌨️</span>
+                    <span>Text: Type your questions</span>
+                </div>
+            </div>
+        </div>
+    `;
+    chatContainer.innerHTML = emptyStateHTML;
 }
 
 function showUserThinkingIndicator() {
@@ -1721,6 +1992,8 @@ socket.on('textOutput', (data) => {
         transcriptionReceived = true;
         handleTextOutput({ role: data.role, content: data.content });
         showAssistantThinkingIndicator();
+        // User finished speaking, assistant is processing
+        setVoiceState(VoiceState.PROCESSING);
     } else if (role === 'ASSISTANT') {
         // Only show speculative text (real-time), skip final text (avoid duplicates)
         if (displayAssistantText) {
@@ -1732,6 +2005,11 @@ socket.on('textOutput', (data) => {
 socket.on('audioOutput', (data) => {
     if (data.content) {
         try {
+            // Update state to speaking when receiving audio
+            if (currentVoiceState !== VoiceState.SPEAKING) {
+                setVoiceState(VoiceState.SPEAKING);
+            }
+            
             const audioData = base64ToFloat32Array(data.content);
             audioPlayer.playAudio(audioData);
 
@@ -1824,6 +2102,11 @@ socket.on('contentEnd', (data) => {
             isRingFadingOut = true;
             targetAssistantAudioLevel = 0;
             
+            // Return to listening state after speaking ends
+            if (isStreaming) {
+                setVoiceState(VoiceState.LISTENING);
+            }
+            
             // Reset tracking after fade completes
             setTimeout(() => {
                 speechStartTime = 0;
@@ -1839,6 +2122,11 @@ socket.on('bargeIn', (data) => {
     console.log('Barge-in event received:', data);
     audioPlayer.bargeIn();
     chatHistoryManager.markLastAssistantInterrupted();
+    
+    // Return to listening state on barge-in
+    if (isStreaming) {
+        setVoiceState(VoiceState.LISTENING);
+    }
     
     // Immediately stop the ring animation on barge-in
     if (audioFadeTimer) {
@@ -1911,8 +2199,28 @@ socket.on('streamInterrupted', (data) => {
     // Just log it for debugging
 });
 
+// Connection status indicator
+const connectionStatus = document.getElementById('connection-status');
+const connectionText = connectionStatus.querySelector('.connection-text');
+
+function updateConnectionStatus(status) {
+    connectionStatus.classList.remove('connected', 'disconnected', 'reconnecting');
+    connectionStatus.classList.add(status);
+    
+    const messages = {
+        connected: 'Connected',
+        disconnected: 'Offline',
+        reconnecting: 'Reconnecting...'
+    };
+    connectionText.textContent = messages[status];
+}
+
+// Initialize connection status
+updateConnectionStatus(socket.connected ? 'connected' : 'disconnected');
+
 socket.on('connect', () => {
     sessionInitialized = false;
+    updateConnectionStatus('connected');
 });
 
 socket.on('disconnect', () => {
@@ -1923,6 +2231,27 @@ socket.on('disconnect', () => {
     hideUserThinkingIndicator();
     hideAssistantThinkingIndicator();
     stopWaveformAnimation();
+    updateConnectionStatus('disconnected');
+});
+
+socket.io.on('reconnect_attempt', () => {
+    updateConnectionStatus('reconnecting');
+});
+
+socket.io.on('reconnect', () => {
+    updateConnectionStatus('connected');
+});
+
+// Browser online/offline events
+window.addEventListener('online', () => {
+    if (!socket.connected) {
+        updateConnectionStatus('reconnecting');
+        socket.connect();
+    }
+});
+
+window.addEventListener('offline', () => {
+    updateConnectionStatus('disconnected');
 });
 
 socket.on('error', (error) => {
@@ -1955,10 +2284,48 @@ socket.on('error', (error) => {
     }
 });
 
+// Disconnect confirmation modal
+const disconnectModal = document.getElementById('disconnect-modal');
+const disconnectCancel = document.getElementById('disconnect-cancel');
+const disconnectConfirm = document.getElementById('disconnect-confirm');
+
+function showDisconnectModal() {
+    disconnectModal.classList.add('visible');
+    // Focus the cancel button for accessibility
+    setTimeout(() => disconnectCancel.focus(), 100);
+}
+
+function hideDisconnectModal() {
+    disconnectModal.classList.remove('visible');
+    // Return focus to voice button
+    voiceBtn.focus();
+}
+
+disconnectCancel.addEventListener('click', hideDisconnectModal);
+
+disconnectConfirm.addEventListener('click', () => {
+    hideDisconnectModal();
+    stopStreaming();
+});
+
+// Close modal on overlay click
+disconnectModal.addEventListener('click', (e) => {
+    if (e.target === disconnectModal) {
+        hideDisconnectModal();
+    }
+});
+
+// Close modal on Escape key
+document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && disconnectModal.classList.contains('visible')) {
+        hideDisconnectModal();
+    }
+});
+
 // Voice button handler
 voiceBtn.addEventListener('click', () => {
     if (isStreaming) {
-        stopStreaming();
+        showDisconnectModal();
     } else {
         startStreaming();
     }

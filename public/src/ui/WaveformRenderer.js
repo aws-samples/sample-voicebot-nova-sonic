@@ -29,7 +29,44 @@ export class WaveformRenderer {
         this.totalAudioDuration = 0;
         this.audioFadeTimer = null;
 
+        // Particles system
+        this.particles = [];
+        this.maxParticles = 30;
+
+        // Visual state
+        this.visualState = 'idle'; // idle, listening, speaking
+        this.stateTransition = 0;
+
         this.initCanvas();
+        this.initParticles();
+    }
+
+    initParticles() {
+        this.particles = [];
+        for (let i = 0; i < this.maxParticles; i++) {
+            this.particles.push(this.createParticle());
+        }
+    }
+
+    createParticle() {
+        const rect = this.waveformCanvas.getBoundingClientRect();
+        return {
+            x: Math.random() * rect.width,
+            y: Math.random() * rect.height,
+            vx: (Math.random() - 0.5) * 0.5,
+            vy: (Math.random() - 0.5) * 0.5,
+            size: Math.random() * 3 + 1,
+            alpha: Math.random() * 0.5 + 0.2,
+            hue: Math.random() * 60 + 270, // Violet-pink range (Nova colors)
+            pulseOffset: Math.random() * Math.PI * 2
+        };
+    }
+
+    setVisualState(state) {
+        if (this.visualState !== state) {
+            this.visualState = state;
+            this.stateTransition = 0;
+        }
     }
 
     initCanvas() {
@@ -74,6 +111,8 @@ export class WaveformRenderer {
         this.totalAudioDuration = 0;
         this.ringFadeAlpha = 0;
         this.isRingFadingOut = false;
+        this.visualState = 'idle';
+        this.stateTransition = 0;
 
         // Clear canvases
         const rect = this.waveformCanvas.getBoundingClientRect();
@@ -170,23 +209,103 @@ export class WaveformRenderer {
         const assistantSmoothing = effectiveTargetAssistantLevel < this.assistantAudioLevel ? 0.03 : 0.15;
         this.assistantAudioLevel += (effectiveTargetAssistantLevel - this.assistantAudioLevel) * assistantSmoothing;
 
+        // Update state transition
+        this.stateTransition = Math.min(1, this.stateTransition + 0.02);
+
         const userLevel = this.audioLevel;
         const baseAmplitude = 1 + userLevel * 59;
         const vibrationIntensity = 0.005 + userLevel * 0.995;
 
+        // Draw ambient background glow
+        this.drawAmbientGlow(width, height, time, userLevel);
+
+        // Draw and update particles
+        this.updateAndDrawParticles(width, height, time, userLevel);
+
+        // Draw main waveform with reflection
         this.drawHorizontalWave(width, centerY, baseAmplitude, time, userLevel, vibrationIntensity);
+
+        // Draw circular ring
         this.drawCircularRing(time);
 
         this.animationId = requestAnimationFrame(() => this.animate());
+    }
+
+    drawAmbientGlow(width, height, time, level) {
+        if (level < 0.01 && this.assistantAudioLevel < 0.01) return;
+
+        const combinedLevel = Math.max(level, this.assistantAudioLevel * 0.7);
+        const pulse = Math.sin(time * 2) * 0.3 + 0.7;
+        const alpha = combinedLevel * 0.15 * pulse;
+
+        // Nova colors: violet (270) to pink (330)
+        let hue = 270; // Violet default
+        if (this.visualState === 'listening') {
+            hue = 160; // Emerald for listening
+        } else if (this.visualState === 'speaking') {
+            hue = 300; // Pink-violet for speaking
+        }
+
+        const gradient = this.ctx.createRadialGradient(
+            width / 2, height / 2, 0,
+            width / 2, height / 2, Math.max(width, height) * 0.6
+        );
+        gradient.addColorStop(0, `hsla(${hue}, 70%, 55%, ${alpha})`);
+        gradient.addColorStop(0.5, `hsla(${hue}, 60%, 45%, ${alpha * 0.5})`);
+        gradient.addColorStop(1, 'transparent');
+
+        this.ctx.fillStyle = gradient;
+        this.ctx.fillRect(0, 0, width, height);
+    }
+
+    updateAndDrawParticles(width, height, time, level) {
+        const combinedLevel = Math.max(level, this.assistantAudioLevel * 0.5);
+        if (combinedLevel < 0.02) return;
+
+        const centerY = height / 2;
+
+        this.particles.forEach(p => {
+            // Update position with audio reactivity
+            const audioInfluence = combinedLevel * 2;
+            p.x += p.vx + Math.sin(time + p.pulseOffset) * audioInfluence;
+            p.y += p.vy + Math.cos(time * 0.7 + p.pulseOffset) * audioInfluence * 0.5;
+
+            // Attract towards center when audio is active
+            const dx = width / 2 - p.x;
+            const dy = centerY - p.y;
+            p.x += dx * 0.001 * combinedLevel;
+            p.y += dy * 0.002 * combinedLevel;
+
+            // Wrap around edges
+            if (p.x < 0) p.x = width;
+            if (p.x > width) p.x = 0;
+            if (p.y < 0) p.y = height;
+            if (p.y > height) p.y = 0;
+
+            // Draw particle
+            const pulse = Math.sin(time * 3 + p.pulseOffset) * 0.5 + 0.5;
+            const size = p.size * (1 + combinedLevel * 2 * pulse);
+            const alpha = p.alpha * combinedLevel * (0.5 + pulse * 0.5);
+
+            this.ctx.beginPath();
+            this.ctx.arc(p.x, p.y, size, 0, Math.PI * 2);
+            this.ctx.fillStyle = `hsla(${p.hue + time * 10}, 80%, 70%, ${alpha})`;
+            this.ctx.fill();
+
+            // Glow effect
+            this.ctx.beginPath();
+            this.ctx.arc(p.x, p.y, size * 2, 0, Math.PI * 2);
+            this.ctx.fillStyle = `hsla(${p.hue + time * 10}, 80%, 60%, ${alpha * 0.3})`;
+            this.ctx.fill();
+        });
     }
 
     drawHorizontalWave(width, centerY, amplitude, time, level, vibrationIntensity) {
         const freq = 0.012;
         const phase = time * 4;
 
-        this.ctx.beginPath();
-        this.ctx.moveTo(0, centerY);
-
+        // Calculate wave points once for both main and reflection
+        const wavePoints = [];
         for (let x = 0; x <= width; x += 1) {
             const wave1 = Math.sin(x * freq + phase) * amplitude;
             const wave2 = Math.sin(x * freq * 2.3 + phase * 2.5) * amplitude * 0.6;
@@ -201,25 +320,54 @@ export class WaveformRenderer {
             const chaos2 = Math.cos(x * 0.35 + time * 55) * Math.sin(time * 80) * amplitude * 0.25 * level;
             const spikes = Math.sin(x * 0.8 + time * 90) * amplitude * 0.15 * vibrationIntensity;
 
-            const y = centerY + wave1 + wave2 + wave3 + vibration + microVibration + 
-                      bounce + bounce2 + rapidPulse + jitter + chaos + chaos2 + spikes;
-            this.ctx.lineTo(x, y);
+            const offset = wave1 + wave2 + wave3 + vibration + microVibration + 
+                          bounce + bounce2 + rapidPulse + jitter + chaos + chaos2 + spikes;
+            wavePoints.push({ x, offset });
         }
 
-        this.hueRotation = (this.hueRotation + 0.5) % 360;
-        const hue1 = this.hueRotation;
-        const hue2 = (this.hueRotation + 60) % 360;
-        const hue3 = (this.hueRotation + 180) % 360;
+        this.hueRotation = (this.hueRotation + 0.3) % 60; // Slower rotation within violet-pink range
+        const hue1 = 270 + this.hueRotation; // Violet base
+        const hue2 = 300 + this.hueRotation * 0.5; // Pink-violet
+        const hue3 = 330; // Pink accent
 
         const gradient = this.ctx.createLinearGradient(0, 0, width, 0);
         const alpha = 0.7 + level * 0.3;
-        gradient.addColorStop(0, `hsla(${hue1}, 100%, 60%, ${alpha})`);
-        gradient.addColorStop(0.33, `hsla(${hue2}, 100%, 65%, ${alpha})`);
-        gradient.addColorStop(0.66, `hsla(${hue3}, 100%, 60%, ${alpha})`);
-        gradient.addColorStop(1, `hsla(${(hue1 + 300) % 360}, 100%, 65%, ${alpha})`);
+        gradient.addColorStop(0, `hsla(${hue1}, 75%, 60%, ${alpha})`);
+        gradient.addColorStop(0.33, `hsla(${hue2}, 70%, 65%, ${alpha})`);
+        gradient.addColorStop(0.66, `hsla(${hue3}, 75%, 60%, ${alpha})`);
+        gradient.addColorStop(1, `hsla(${hue1}, 70%, 65%, ${alpha})`);
+
+        // Draw reflection first (behind main wave)
+        if (level > 0.05) {
+            this.ctx.save();
+            this.ctx.beginPath();
+            this.ctx.moveTo(0, centerY);
+            wavePoints.forEach(p => {
+                this.ctx.lineTo(p.x, centerY - p.offset * 0.4); // Inverted and smaller
+            });
+
+            const reflectionAlpha = level * 0.25;
+            const reflectionGradient = this.ctx.createLinearGradient(0, centerY, 0, centerY - 40);
+            reflectionGradient.addColorStop(0, `hsla(${hue2}, 80%, 60%, ${reflectionAlpha})`);
+            reflectionGradient.addColorStop(1, `hsla(${hue2}, 80%, 60%, 0)`);
+
+            this.ctx.strokeStyle = reflectionGradient;
+            this.ctx.lineWidth = 1 + level;
+            this.ctx.globalAlpha = 0.4;
+            this.ctx.filter = 'blur(2px)';
+            this.ctx.stroke();
+            this.ctx.restore();
+        }
+
+        // Draw main wave
+        this.ctx.beginPath();
+        this.ctx.moveTo(0, centerY);
+        wavePoints.forEach(p => {
+            this.ctx.lineTo(p.x, centerY + p.offset);
+        });
 
         this.ctx.save();
-        this.ctx.shadowColor = `hsla(${hue2}, 100%, 60%, ${0.4 + level * 0.4})`;
+        this.ctx.shadowColor = `hsla(${hue2}, 75%, 60%, ${0.4 + level * 0.4})`;
         this.ctx.shadowBlur = 25 + level * 40;
         this.ctx.strokeStyle = gradient;
         this.ctx.lineWidth = 2 + level * 2;
@@ -227,11 +375,11 @@ export class WaveformRenderer {
         this.ctx.lineJoin = 'round';
         this.ctx.stroke();
 
-        this.ctx.shadowColor = `hsla(${hue1}, 100%, 70%, ${0.5 + level * 0.3})`;
+        this.ctx.shadowColor = `hsla(${hue1}, 70%, 70%, ${0.5 + level * 0.3})`;
         this.ctx.shadowBlur = 15 + level * 25;
         this.ctx.stroke();
 
-        this.ctx.shadowColor = `hsla(${hue3}, 100%, 80%, ${0.6 + level * 0.4})`;
+        this.ctx.shadowColor = `hsla(${hue3}, 75%, 75%, ${0.6 + level * 0.4})`;
         this.ctx.shadowBlur = 8 + level * 15;
         this.ctx.lineWidth = 1.5 + level * 1.5;
         this.ctx.stroke();
@@ -265,8 +413,10 @@ export class WaveformRenderer {
 
         const buttonRadius = 50;
         const ringRadius = buttonRadius + 12 + level * 15;
-        const baseHue = 220;
-        const hue = level > 0.1 ? (time * 50) % 360 : baseHue;
+        
+        // Nova colors: violet (270) to pink (330)
+        const baseHue = 270;
+        const hue = level > 0.1 ? 270 + (Math.sin(time * 2) * 30) : baseHue; // Oscillate between violet and pink
         const alpha = (0.6 + level * 0.4) * this.ringFadeAlpha;
 
         const segments = 120;
@@ -289,19 +439,22 @@ export class WaveformRenderer {
         this.ringCtx.closePath();
 
         this.ringCtx.save();
-        this.ringCtx.shadowColor = `hsla(${hue}, 100%, 60%, ${alpha * 0.8})`;
+        // Violet glow
+        this.ringCtx.shadowColor = `hsla(${hue}, 80%, 60%, ${alpha * 0.8})`;
         this.ringCtx.shadowBlur = 30 + level * 50;
-        this.ringCtx.strokeStyle = `hsla(${hue}, 100%, 65%, ${alpha})`;
+        this.ringCtx.strokeStyle = `hsla(${hue}, 75%, 65%, ${alpha})`;
         this.ringCtx.lineWidth = 2 + level * 3;
         this.ringCtx.stroke();
 
-        const hue2 = level > 0.1 ? (hue + 60) % 360 : baseHue;
-        this.ringCtx.shadowColor = `hsla(${hue2}, 100%, 60%, ${alpha * 0.6})`;
+        // Pink accent
+        const hue2 = 330; // Pink
+        this.ringCtx.shadowColor = `hsla(${hue2}, 80%, 60%, ${alpha * 0.6})`;
         this.ringCtx.shadowBlur = 20 + level * 35;
         this.ringCtx.stroke();
 
-        const hue3 = level > 0.1 ? (hue + 120) % 360 : baseHue;
-        this.ringCtx.shadowColor = `hsla(${hue3}, 100%, 70%, ${alpha * 0.7})`;
+        // Light violet highlight
+        const hue3 = 280;
+        this.ringCtx.shadowColor = `hsla(${hue3}, 70%, 70%, ${alpha * 0.7})`;
         this.ringCtx.shadowBlur = 10 + level * 20;
         this.ringCtx.lineWidth = 1 + level * 2;
         this.ringCtx.stroke();
